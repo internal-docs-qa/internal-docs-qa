@@ -1,4 +1,4 @@
-"""FastAPI application exposing retrieval over the document collection."""
+"""FastAPI application exposing retrieval, generation and the agent."""
 
 import logging
 from collections.abc import AsyncGenerator
@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.models import (
+    AgentChatRequest,
+    AgentChatResponse,
     ChatRequest,
     ChatResponse,
     Citation,
@@ -18,16 +20,20 @@ from api.models import (
     RetrieveRequest,
     RetrieveResponse,
 )
+from core.agent import Agent
 from core.embedder import Embedder
 from core.prompt_templates import REFUSAL_MESSAGE, format_context
 from services.llm_service import FAILURE_MESSAGE, LLMService
 from services.vector_store import VectorStore
+from tools.github import GitHubTool
+from tools.search_docs import SearchDocsTool
 
 logger = logging.getLogger(__name__)
 
 embedder: Embedder | None = None
 store: VectorStore | None = None
 llm: LLMService | None = None
+agent: Agent | None = None
 
 
 @asynccontextmanager
@@ -45,12 +51,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    global embedder, store, llm
+    global embedder, store, llm, agent
 
     logger.info("Loading embedding model")
     embedder = Embedder()
     store = VectorStore()
     llm = LLMService()
+    agent = Agent(
+        client=llm.client,
+        search_tool=SearchDocsTool(embedder=embedder, store=store),
+        github_tool=GitHubTool(),
+    )
     logger.info("Ready — collection holds %d chunks", store.count())
 
     yield
@@ -58,6 +69,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     embedder = None
     store = None
     llm = None
+    agent = None
 
 
 app = FastAPI(title="Internal Docs QA", lifespan=lifespan)
@@ -187,3 +199,42 @@ def chat(request: ChatRequest) -> ChatResponse:
     ]
 
     return ChatResponse(question=request.question, answer=answer, citations=citations)
+
+
+@app.post(
+    "/api/v2/chat",
+    response_model=AgentChatResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "Not found"},
+        405: {"model": ErrorResponse, "description": "Method not allowed"},
+        422: {"model": ErrorResponse, "description": "Invalid request"},
+        500: {"model": ErrorResponse, "description": "Unexpected error"},
+    },
+)
+def agent_chat(request: AgentChatRequest) -> AgentChatResponse:
+    """Answer a question with the agent, reporting which tools it used."""
+    if agent is None:
+        raise RuntimeError("Service not initialised")
+
+    result = agent.run(request.question)
+
+    if result.hit_step_limit:
+        logger.warning("Step limit reached for %r", request.question)
+
+    citations = [
+        Citation(
+            filename=meta["filename"],
+            path=meta["path"],
+            chunk_index=meta["chunk_index"],
+        )
+        for meta in result.citations
+    ]
+
+    return AgentChatResponse(
+        question=request.question,
+        answer=result.answer,
+        citations=citations,
+        tool_trace=result.tool_trace,
+        steps=result.steps,
+        hit_step_limit=result.hit_step_limit,
+    )
