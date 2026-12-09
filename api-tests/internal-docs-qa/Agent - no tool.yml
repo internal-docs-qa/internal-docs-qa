@@ -1,0 +1,31 @@
+info:
+  name: Agent - no tool
+  type: http
+  seq: 9
+
+http:
+  method: POST
+  url: "{{base_url}}/api/v2/chat"
+  body:
+    type: json
+    data: '{"question": "Hello, who are you?"}'
+  auth: inherit
+
+runtime:
+  assertions:
+    - expression: "res.status     "
+      operator: eq
+      value: "200"
+    - expression: res.body.tool_trace.length
+      operator: eq
+      value: "0"
+    - expression: res.body.citations.length
+      operator: eq
+      value: "0"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
