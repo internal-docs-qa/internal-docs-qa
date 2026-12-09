@@ -1,0 +1,31 @@
+info:
+  name: Agent - multi-tool
+  type: http
+  seq: 8
+
+http:
+  method: POST
+  url: "{{base_url}}/api/v2/chat"
+  body:
+    type: json
+    data: '{"question": "What is our deployment strategy, and who made the last commit to internal-docs-qa/internal-docs-qa?"}'
+  auth: inherit
+
+runtime:
+  assertions:
+    - expression: "res.status "
+      operator: eq
+      value: "200"
+    - expression: res.body.tool_trace.length
+      operator: eq
+      value: "2"
+    - expression: res.body.citations.length
+      operator: gt
+      value: "0"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
