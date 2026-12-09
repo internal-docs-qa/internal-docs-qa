@@ -56,3 +56,21 @@ class ChatResponse(BaseModel):
     question: str
     answer: str
     citations: list[Citation]
+
+
+class AgentChatRequest(BaseModel):
+    question: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="The natural language question",
+        examples=["What is our deployment strategy, and who made the last commit?"],
+    )
+
+
+class AgentChatResponse(BaseModel):
+    question: str
+    answer: str
+    citations: list[Citation]
+    tool_trace: list[str]
+    steps: int
+    hit_step_limit: bool
