@@ -25,6 +25,7 @@ class AgentResult:
 
     answer: str
     tool_trace: list[str] = field(default_factory=list)
+    citations: list[dict[str, Any]] = field(default_factory=list)
     steps: int = 0
     hit_step_limit: bool = False
 
@@ -41,10 +42,15 @@ class Agent:
     ) -> None:
         self.client = client
         self.max_steps = max_steps
+
+        # The docs tool is held separately because it yields chunk metadata as
+        # well as text, and the API needs that metadata for citations.
+        self.search_tool = search_tool
+
         self.tools: dict[str, Callable[..., str]] = {
-            search_tool.name: search_tool.search,
             github_tool.name: github_tool.get_recent_commits,
         }
+
         self.gemini_tools: list[Any] = [
             types.Tool(
                 function_declarations=[
@@ -60,6 +66,7 @@ class Agent:
             types.Content(role="user", parts=[types.Part(text=question)])
         ]
         trace: list[str] = []
+        citations: list[dict[str, Any]] = []
 
         for step in range(1, self.max_steps + 1):
             try:
@@ -74,19 +81,34 @@ class Agent:
                 )
             except Exception:
                 logger.exception("Model call failed on step %d", step)
-                return AgentResult(answer=FAILURE_MESSAGE, tool_trace=trace, steps=step)
+                return AgentResult(
+                    answer=FAILURE_MESSAGE,
+                    tool_trace=trace,
+                    citations=citations,
+                    steps=step,
+                )
 
             calls = response.function_calls
 
             if not calls:
                 answer = (response.text or "").strip() or FAILURE_MESSAGE
                 logger.info("Answered in %d step(s), tools used: %s", step, trace or "none")
-                return AgentResult(answer=answer, tool_trace=trace, steps=step)
+                return AgentResult(
+                    answer=answer,
+                    tool_trace=trace,
+                    citations=citations,
+                    steps=step,
+                )
 
             candidates = response.candidates
             if not candidates or candidates[0].content is None:
                 logger.warning("Model asked for tools but returned no content")
-                return AgentResult(answer=FAILURE_MESSAGE, tool_trace=trace, steps=step)
+                return AgentResult(
+                    answer=FAILURE_MESSAGE,
+                    tool_trace=trace,
+                    citations=citations,
+                    steps=step,
+                )
 
             contents.append(candidates[0].content)
 
@@ -95,7 +117,7 @@ class Agent:
                 name = call.name or ""
                 args = dict(call.args or {})
                 trace.append(name)
-                output = self._run_tool(name, args)
+                output = self._run_tool(name, args, citations)
                 results.append(
                     types.Part.from_function_response(name=name, response={"result": output})
                 )
@@ -106,12 +128,23 @@ class Agent:
         return AgentResult(
             answer=MAX_STEPS_MESSAGE,
             tool_trace=trace,
+            citations=citations,
             steps=self.max_steps,
             hit_step_limit=True,
         )
 
-    def _run_tool(self, name: str, args: dict[str, Any]) -> str:
+    def _run_tool(self, name: str, args: dict[str, Any], citations: list[dict[str, Any]]) -> str:
         """Run one tool the model asked for, turning any failure into text."""
+        if name == self.search_tool.name:
+            logger.info("Running %s with %s", name, args)
+            try:
+                text, matches = self.search_tool.search_with_metadata(**args)
+            except Exception:
+                logger.exception("Tool %s raised", name)
+                return f"The tool '{name}' failed. That information is unavailable."
+            self._add_citations(citations, matches)
+            return text
+
         function = self.tools.get(name)
         if function is None:
             logger.warning("Model asked for unknown tool %r", name)
@@ -123,3 +156,14 @@ class Agent:
         except Exception:
             logger.exception("Tool %s raised", name)
             return f"The tool '{name}' failed. That information is unavailable."
+
+    @staticmethod
+    def _add_citations(citations: list[dict[str, Any]], matches: list[dict[str, Any]]) -> None:
+        """Add the matches we haven't already cited in this run."""
+        seen = {(entry["path"], entry["chunk_index"]) for entry in citations}
+        for match in matches:
+            meta = match["metadata"]
+            key = (meta["path"], meta["chunk_index"])
+            if key not in seen:
+                seen.add(key)
+                citations.append(meta)
