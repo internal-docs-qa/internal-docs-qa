@@ -20,7 +20,7 @@ from api.models import (
     RetrieveRequest,
     RetrieveResponse,
 )
-from core.agent import Agent
+from core.agent import Agent, build_model
 from core.embedder import Embedder
 from core.prompt_templates import REFUSAL_MESSAGE, format_context
 from services.llm_service import FAILURE_MESSAGE, LLMService
@@ -58,7 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     store = VectorStore()
     llm = LLMService()
     agent = Agent(
-        client=llm.client,
+        model=build_model(),
         search_tool=SearchDocsTool(embedder=embedder, store=store),
         github_tool=GitHubTool(),
     )
