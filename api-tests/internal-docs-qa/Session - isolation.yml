@@ -1,0 +1,28 @@
+info:
+  name: Session - isolation
+  type: http
+  seq: 20
+
+http:
+  method: POST
+  url: "{{base_url}}/api/v3/chat"
+  body:
+    type: json
+    data: '{"question": "What about refresh ones?"}'
+  auth: inherit
+
+runtime:
+  assertions:
+    - expression: "res.status  "
+      operator: eq
+      value: "200"
+    - expression: "res.body.session_id "
+      operator: neq
+      value: "{{session_id}}"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

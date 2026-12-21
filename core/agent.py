@@ -1,13 +1,17 @@
-"""ReAct loop, built on LangGraph."""
+"""ReAct loop with per-session memory, built on LangGraph."""
 
 import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages.utils import trim_messages
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.prebuilt import create_react_agent
 
@@ -19,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 MAX_STEPS = 5
+MAX_HISTORY_MESSAGES = 10
 FAILURE_MESSAGE = "The answer service is temporarily unavailable. Please try again shortly."
 
 
@@ -49,6 +54,32 @@ def build_model(model_name: str = MODEL_NAME) -> ChatGoogleGenerativeAI:
     return ChatGoogleGenerativeAI(model=model_name, temperature=0.0)
 
 
+def _trim_history(state: dict[str, Any]) -> dict[str, Any]:
+    """Send the model only the most recent turns of a long conversation.
+
+    Returns llm_input_messages rather than messages, so the full history stays
+    in the checkpoint and only what the model sees is shortened. Trimming starts
+    on a human message because dropping an AI message that requested a tool
+    would orphan the tool result and the next model call would fail - which is
+    why the kept count is often below the limit rather than exactly on it.
+    """
+    messages = state["messages"]
+    if len(messages) <= MAX_HISTORY_MESSAGES:
+        return {}
+
+    kept = trim_messages(
+        messages,
+        strategy="last",
+        token_counter=len,  # count messages, not tokens
+        max_tokens=MAX_HISTORY_MESSAGES,
+        start_on="human",
+        include_system=True,
+        allow_partial=False,
+    )
+    logger.info("Trimmed history from %d to %d messages", len(messages), len(kept))
+    return {"llm_input_messages": kept}
+
+
 class Agent:
     """Runs a LangGraph ReAct agent over the docs and GitHub tools."""
 
@@ -57,15 +88,17 @@ class Agent:
         model: ChatGoogleGenerativeAI,
         search_tool: SearchDocsTool,
         github_tool: GitHubTool,
+        checkpointer: BaseCheckpointSaver[Any] | None = None,
         max_steps: int = MAX_STEPS,
     ) -> None:
         self.model = model
         self.search_tool = search_tool
         self.github_tool = github_tool
+        self.checkpointer = checkpointer
         self.max_steps = max_steps
 
-    def run(self, question: str) -> AgentResult:
-        """Answer a question, calling tools as the model asks for them."""
+    def run(self, question: str, session_id: str | None = None) -> AgentResult:
+        """Answer a question, continuing the session's conversation if given."""
         # LangGraph owns the loop, so there is no central place to intercept
         # tool calls. Both lists are per-run and closed over by the tool
         # wrappers, which keeps them correct under concurrent requests and
@@ -77,17 +110,21 @@ class Agent:
             self.model,
             self._build_tools(citations, trace),
             prompt=AGENT_SYSTEM_PROMPT,
+            pre_model_hook=_trim_history,
+            checkpointer=self.checkpointer,
         )
 
-        # LangGraph counts every node visit, and one reasoning round is two
-        # visits (model, then tools), plus a final model call to answer.
-        recursion_limit = 2 * self.max_steps + 1
+        config: RunnableConfig = {
+            # LangGraph counts every node visit, and one reasoning round is two
+            # visits (model, then tools), plus a final model call to answer.
+            "recursion_limit": 2 * self.max_steps + 1,
+            # A checkpointed graph always needs a thread id. Without a session,
+            # use a throwaway one so the run is effectively stateless.
+            "configurable": {"thread_id": session_id or str(uuid4())},
+        }
 
         try:
-            state = graph.invoke(
-                {"messages": [("user", question)]},
-                config={"recursion_limit": recursion_limit},
-            )
+            state = graph.invoke({"messages": [("user", question)]}, config=config)
         except GraphRecursionError:
             logger.warning("Hit the %d-step limit; tools used: %s", self.max_steps, trace)
             return AgentResult(
@@ -107,9 +144,14 @@ class Agent:
 
         messages = state["messages"]
         answer = self._text_of(messages[-1]).strip() or FAILURE_MESSAGE
-        steps = sum(1 for message in messages if isinstance(message, AIMessage))
+        steps = self._steps_this_turn(messages)
 
-        logger.info("Answered in %d step(s), tools used: %s", steps, trace or "none")
+        logger.info(
+            "Answered in %d step(s), tools used: %s, history %d messages",
+            steps,
+            trace or "none",
+            len(messages),
+        )
         return AgentResult(
             answer=answer,
             tool_trace=trace,
@@ -189,6 +231,15 @@ class Agent:
             elif isinstance(block, dict) and block.get("type") == "text":
                 parts.append(str(block.get("text", "")))
         return "".join(parts)
+
+    @staticmethod
+    def _steps_this_turn(messages: list[Any]) -> int:
+        """Count model turns since the latest question, not the whole session."""
+        last_human = 0
+        for index, message in enumerate(messages):
+            if isinstance(message, HumanMessage):
+                last_human = index
+        return sum(1 for message in messages[last_human:] if isinstance(message, AIMessage))
 
     @staticmethod
     def _add_citations(citations: list[dict[str, Any]], matches: list[dict[str, Any]]) -> None:
