@@ -1,0 +1,39 @@
+info:
+  name: Session - new conversation
+  type: http
+  seq: 18
+
+http:
+  method: POST
+  url: "{{base_url}}/api/v3/chat"
+  body:
+    type: json
+    data: '{"question": "How long do auth tokens last?"}'
+  auth: inherit
+
+runtime:
+  assertions:
+    - expression: "res.status   "
+      operator: eq
+      value: "200"
+    - expression: "res.body.session_id  "
+      operator: isDefined
+    - expression: "res.body.tool_trace.length "
+      operator: gt
+      value: "0"
+  actions:
+    - type: set-variable
+      phase: after-response
+      selector:
+        expression: res.body.session_id
+        method: jsonq
+      variable:
+        name: session_id
+        scope: runtime
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
