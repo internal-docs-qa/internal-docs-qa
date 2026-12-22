@@ -1,11 +1,11 @@
 info:
   name: Chat - unknown path
   type: http
-  seq: 12
+  seq: 5
 
 http:
   method: POST
-  url: "{{base_url}}/api/v1/chatt"
+  url: "{{base_url}}/api/v3/chatt"
   body:
     type: json
     data: '{"question": "how long do auth tokens last?"}'
