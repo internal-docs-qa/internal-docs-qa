@@ -35,45 +35,12 @@ class ErrorResponse(BaseModel):
     field: str | None = None
 
 
-class ChatRequest(BaseModel):
-    """A question for the full RAG pipeline."""
-
-    question: str = Field(min_length=1, description="The natural language question")
-    top_k: int = Field(default=3, ge=1, le=10, description="How many chunks to retrieve")
-
-
 class Citation(BaseModel):
     """Where a piece of the answer came from."""
 
     filename: str
     path: str
     chunk_index: int
-
-
-class ChatResponse(BaseModel):
-    """An answer with its sources."""
-
-    question: str
-    answer: str
-    citations: list[Citation]
-
-
-class AgentChatRequest(BaseModel):
-    question: str = Field(
-        min_length=1,
-        max_length=2000,
-        description="The natural language question",
-        examples=["What is our deployment strategy, and who made the last commit?"],
-    )
-
-
-class AgentChatResponse(BaseModel):
-    question: str
-    answer: str
-    citations: list[Citation]
-    tool_trace: list[str]
-    steps: int
-    hit_step_limit: bool
 
 
 class SessionChatRequest(BaseModel):

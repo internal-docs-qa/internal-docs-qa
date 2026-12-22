@@ -1,7 +1,7 @@
 info:
   name: Session - new conversation
   type: http
-  seq: 18
+  seq: 8
 
 http:
   method: POST
