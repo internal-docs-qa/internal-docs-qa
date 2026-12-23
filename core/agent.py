@@ -2,11 +2,12 @@
 
 import logging
 import os
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.messages.utils import trim_messages
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
@@ -89,12 +90,14 @@ class Agent:
         search_tool: SearchDocsTool,
         github_tool: GitHubTool,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
+        async_checkpointer: BaseCheckpointSaver[Any] | None = None,
         max_steps: int = MAX_STEPS,
     ) -> None:
         self.model = model
         self.search_tool = search_tool
         self.github_tool = github_tool
         self.checkpointer = checkpointer
+        self.async_checkpointer = async_checkpointer
         self.max_steps = max_steps
 
     def run(self, question: str, session_id: str | None = None) -> AgentResult:
@@ -157,6 +160,77 @@ class Agent:
             tool_trace=trace,
             citations=citations,
             steps=steps,
+        )
+
+    async def stream(
+        self, question: str, session_id: str | None = None
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Yield (kind, payload) pairs as the agent works: tool, token, done, error."""
+        citations: list[dict[str, Any]] = []
+        trace: list[str] = []
+
+        graph = create_react_agent(
+            self.model,
+            self._build_tools(citations, trace),
+            prompt=AGENT_SYSTEM_PROMPT,
+            pre_model_hook=_trim_history,
+            checkpointer=self.async_checkpointer,
+        )
+
+        config: RunnableConfig = {
+            "recursion_limit": 2 * self.max_steps + 1,
+            "configurable": {"thread_id": session_id or str(uuid4())},
+        }
+
+        try:
+            async for event in graph.astream(
+                {"messages": [("user", question)]},
+                config=config,
+                stream_mode=["updates", "messages"],
+            ):
+                # A list of stream modes yields (mode, chunk) pairs, but the
+                # SDK's type hint is too loose for MyPy to see that.
+                mode, chunk = cast(tuple[str, Any], event)
+
+            if mode == "messages":
+                token, _meta = chunk
+                if isinstance(token, AIMessageChunk):
+                    text = self._text_of(token)
+                    if text:
+                        yield "token", {"text": text}
+
+            elif mode == "updates":
+                for payload in (chunk or {}).values():
+                    for message in (payload or {}).get("messages", []) or []:
+                        for call in getattr(message, "tool_calls", None) or []:
+                            yield "tool", {"name": str(call.get("name", ""))}
+
+        except GraphRecursionError:
+            logger.warning("Hit the %d-step limit; tools used: %s", self.max_steps, trace)
+            yield "token", {"text": MAX_STEPS_MESSAGE}
+            yield (
+                "done",
+                {
+                    "tool_trace": trace,
+                    "citations": citations,
+                    "hit_step_limit": True,
+                },
+            )
+            return
+
+        except Exception:
+            logger.exception("Agent stream failed")
+            yield "error", {"message": FAILURE_MESSAGE}
+            return
+
+        logger.info("Streamed answer, tools used: %s", trace or "none")
+        yield (
+            "done",
+            {
+                "tool_trace": trace,
+                "citations": citations,
+                "hit_step_limit": False,
+            },
         )
 
     def _build_tools(self, citations: list[dict[str, Any]], trace: list[str]) -> list[BaseTool]:
