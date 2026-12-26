@@ -192,18 +192,18 @@ class Agent:
                 # SDK's type hint is too loose for MyPy to see that.
                 mode, chunk = cast(tuple[str, Any], event)
 
-            if mode == "messages":
-                token, _meta = chunk
-                if isinstance(token, AIMessageChunk):
-                    text = self._text_of(token)
-                    if text:
-                        yield "token", {"text": text}
+                if mode == "messages":
+                    token, _meta = chunk
+                    if isinstance(token, AIMessageChunk):
+                        text = self._text_of(token)
+                        if text:
+                            yield "token", {"text": text}
 
-            elif mode == "updates":
-                for payload in (chunk or {}).values():
-                    for message in (payload or {}).get("messages", []) or []:
-                        for call in getattr(message, "tool_calls", None) or []:
-                            yield "tool", {"name": str(call.get("name", ""))}
+                elif mode == "updates":
+                    for payload in (chunk or {}).values():
+                        for message in (payload or {}).get("messages", []) or []:
+                            for call in getattr(message, "tool_calls", None) or []:
+                                yield "tool", {"name": str(call.get("name", ""))}
 
         except GraphRecursionError:
             logger.warning("Hit the %d-step limit; tools used: %s", self.max_steps, trace)
