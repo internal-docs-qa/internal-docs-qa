@@ -8,7 +8,25 @@ import "./App.css";
 const API = "http://localhost:8080/api/v3/chat/stream";
 
 type Citation = { path: string; filename: string; chunk_index: number };
-type Message = { role: "user" | "assistant"; text: string; citations?: Citation[] };
+type Message = {
+  role: "user" | "assistant";
+  text: string;
+  citations?: Citation[];
+  tools?: string[];
+};
+
+function ToolTrace({ names }: { names: string[] }) {
+  return (
+    <div className="tools">
+      <span className="tools-label">Tools used</span>
+      {names.map((n, i) => (
+        <span key={i} className="tool-chip">
+          {n}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 function Citations({ items }: { items: Citation[] }) {
   const [open, setOpen] = useState(false);
@@ -86,7 +104,7 @@ export default function App() {
           if (event === "start") {
             setSessionId(data.session_id);
           } else if (event === "tool") {
-            setStatus(`Searching ${data.name.replace(/_/g, " ")}…`);
+            setStatus(`Running ${data.name.replace(/_/g, " ")}…`);
           } else if (event === "token") {
             setStatus("");
             setMessages((m) => {
@@ -99,7 +117,11 @@ export default function App() {
             setMessages((m) => {
               const next = [...m];
               const last = next[next.length - 1];
-              next[next.length - 1] = { ...last, citations: data.citations ?? [] };
+              next[next.length - 1] = {
+                ...last,
+                citations: data.citations ?? [],
+                tools: data.tool_trace ?? [],
+              };
               return next;
             });
           } else if (event === "error") {
@@ -109,7 +131,7 @@ export default function App() {
       }
     } catch (err) {
       console.error("stream failed", err);
-      setError(err instanceof Error ? err.message : "Something went wrong.");
+      setError("The copilot is unavailable right now. Please try again.");
     } finally {
       setBusy(false);
       setStatus("");
@@ -167,6 +189,7 @@ export default function App() {
                 m.text
               )}
 
+              {m.tools && m.tools.length > 0 && <ToolTrace names={m.tools} />}
               {m.citations && m.citations.length > 0 && <Citations items={m.citations} />}
             </div>
           </div>
