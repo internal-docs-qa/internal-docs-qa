@@ -1,12 +1,10 @@
 """Manual check for US-303: routing, synthesis, and no-tool answers."""
 
 import logging
-import os
 
 from dotenv import load_dotenv
-from google import genai
 
-from core.agent import Agent
+from core.agent import Agent, build_model
 from core.embedder import Embedder
 from services.vector_store import VectorStore
 from tools.github import GitHubTool
@@ -41,10 +39,9 @@ CASES = [
 def main() -> None:
     embedder = Embedder()
     store = VectorStore()
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
     agent = Agent(
-        client=client,
+        model=build_model(),
         search_tool=SearchDocsTool(embedder=embedder, store=store),
         github_tool=GitHubTool(),
     )
@@ -69,7 +66,7 @@ def main() -> None:
     print("step limit (max_steps=1)")
     print("=" * 70)
     capped = Agent(
-        client=client,
+        model=build_model(),
         search_tool=SearchDocsTool(embedder=embedder, store=store),
         github_tool=GitHubTool(),
         max_steps=1,
