@@ -51,6 +51,11 @@ class SearchDocsTool:
 
     def search(self, query: str, top_k: int = 3) -> str:
         """Retrieve the passages most relevant to a query, as formatted text."""
+        text, _ = self.search_with_metadata(query, top_k)
+        return text
+
+    def search_with_metadata(self, query: str, top_k: int = 3) -> tuple[str, list[dict[str, Any]]]:
+        """Same as search, but also returns the matches behind the text."""
         logger.info("Tool %s called with query=%r", self.name, query)
 
         vector = self.embedder.embed([query])[0]
@@ -71,10 +76,10 @@ class SearchDocsTool:
                 MAX_DISTANCE,
                 matches[0]["distance"] if matches else float("inf"),
             )
-            return NO_RESULTS_MESSAGE
+            return NO_RESULTS_MESSAGE, []
 
         logger.info("Tool %s returning %d of %d matches", self.name, len(relevant), len(matches))
-        return format_context(relevant)
+        return format_context(relevant), relevant
 
     @property
     def declaration(self) -> types.FunctionDeclaration:
