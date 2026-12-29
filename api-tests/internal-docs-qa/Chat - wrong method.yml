@@ -1,11 +1,11 @@
 info:
   name: Chat - wrong method
   type: http
-  seq: 14
+  seq: 7
 
 http:
   method: GET
-  url: "{{base_url}}/api/v1/chat"
+  url: "{{base_url}}/api/v3/chat"
   auth: inherit
 
 runtime:

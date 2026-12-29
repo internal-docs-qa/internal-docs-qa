@@ -1,4 +1,4 @@
-"""FastAPI application exposing retrieval, generation and the agent."""
+"""FastAPI application exposing document retrieval and the agent."""
 
 import logging
 import sqlite3
@@ -6,17 +6,13 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.models import (
-    AgentChatRequest,
-    AgentChatResponse,
-    ChatRequest,
-    ChatResponse,
     Citation,
     ErrorResponse,
     RetrievedChunk,
@@ -27,8 +23,6 @@ from api.models import (
 )
 from core.agent import Agent, build_model
 from core.embedder import Embedder
-from core.prompt_templates import REFUSAL_MESSAGE, format_context
-from services.llm_service import FAILURE_MESSAGE, LLMService
 from services.vector_store import VectorStore
 from tools.github import GitHubTool
 from tools.search_docs import SearchDocsTool
@@ -39,7 +33,6 @@ CHECKPOINT_DB = "checkpoints.db"
 
 embedder: Embedder | None = None
 store: VectorStore | None = None
-llm: LLMService | None = None
 agent: Agent | None = None
 checkpoint_conn: sqlite3.Connection | None = None
 
@@ -59,12 +52,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    global embedder, store, llm, agent, checkpoint_conn
+    global embedder, store, agent, checkpoint_conn
 
     logger.info("Loading embedding model")
     embedder = Embedder()
     store = VectorStore()
-    llm = LLMService()
 
     # check_same_thread=False so FastAPI's thread pool can share one
     # connection; SqliteSaver locks internally.
@@ -88,7 +80,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     embedder = None
     store = None
-    llm = None
     agent = None
     checkpoint_conn = None
 
@@ -179,86 +170,6 @@ def retrieve(request: RetrieveRequest) -> RetrieveResponse:
     ]
 
     return RetrieveResponse(query=request.query, results=results)
-
-
-@app.post(
-    "/api/v1/chat",
-    response_model=ChatResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Not found"},
-        405: {"model": ErrorResponse, "description": "Method not allowed"},
-        422: {"model": ErrorResponse, "description": "Invalid request"},
-        503: {"model": ErrorResponse, "description": "LLM provider unavailable"},
-        500: {"model": ErrorResponse, "description": "Unexpected error"},
-    },
-)
-def chat(request: ChatRequest) -> ChatResponse:
-    """Answer a question from the document collection, with sources."""
-    if embedder is None or store is None or llm is None:
-        raise RuntimeError("Service not initialised")
-
-    vector = embedder.embed([request.question])[0]
-    matches = store.query(vector, top_k=request.top_k)
-    context = format_context(matches)
-    answer = llm.generate_response(context, request.question)
-
-    if answer == FAILURE_MESSAGE:
-        logger.error("LLM unavailable for %r", request.question)
-        raise HTTPException(status_code=503, detail=FAILURE_MESSAGE)
-
-    if answer.strip() == REFUSAL_MESSAGE:
-        logger.info("Refused: no grounded answer for %r", request.question)
-        return ChatResponse(question=request.question, answer=answer, citations=[])
-
-    citations = [
-        Citation(
-            filename=match["metadata"]["filename"],
-            path=match["metadata"]["path"],
-            chunk_index=match["metadata"]["chunk_index"],
-        )
-        for match in matches
-    ]
-
-    return ChatResponse(question=request.question, answer=answer, citations=citations)
-
-
-@app.post(
-    "/api/v2/chat",
-    response_model=AgentChatResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Not found"},
-        405: {"model": ErrorResponse, "description": "Method not allowed"},
-        422: {"model": ErrorResponse, "description": "Invalid request"},
-        500: {"model": ErrorResponse, "description": "Unexpected error"},
-    },
-)
-def agent_chat(request: AgentChatRequest) -> AgentChatResponse:
-    """Answer a question with the agent, reporting which tools it used."""
-    if agent is None:
-        raise RuntimeError("Service not initialised")
-
-    result = agent.run(request.question)
-
-    if result.hit_step_limit:
-        logger.warning("Step limit reached for %r", request.question)
-
-    citations = [
-        Citation(
-            filename=meta["filename"],
-            path=meta["path"],
-            chunk_index=meta["chunk_index"],
-        )
-        for meta in result.citations
-    ]
-
-    return AgentChatResponse(
-        question=request.question,
-        answer=result.answer,
-        citations=citations,
-        tool_trace=result.tool_trace,
-        steps=result.steps,
-        hit_step_limit=result.hit_step_limit,
-    )
 
 
 @app.post(
