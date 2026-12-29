@@ -1,12 +1,15 @@
 """FastAPI application exposing retrieval, generation and the agent."""
 
 import logging
+import sqlite3
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from langgraph.checkpoint.sqlite import SqliteSaver
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.models import (
@@ -19,6 +22,8 @@ from api.models import (
     RetrievedChunk,
     RetrieveRequest,
     RetrieveResponse,
+    SessionChatRequest,
+    SessionChatResponse,
 )
 from core.agent import Agent, build_model
 from core.embedder import Embedder
@@ -30,10 +35,13 @@ from tools.search_docs import SearchDocsTool
 
 logger = logging.getLogger(__name__)
 
+CHECKPOINT_DB = "checkpoints.db"
+
 embedder: Embedder | None = None
 store: VectorStore | None = None
 llm: LLMService | None = None
 agent: Agent | None = None
+checkpoint_conn: sqlite3.Connection | None = None
 
 
 @asynccontextmanager
@@ -51,25 +59,38 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    global embedder, store, llm, agent
+    global embedder, store, llm, agent, checkpoint_conn
 
     logger.info("Loading embedding model")
     embedder = Embedder()
     store = VectorStore()
     llm = LLMService()
+
+    # check_same_thread=False so FastAPI's thread pool can share one
+    # connection; SqliteSaver locks internally.
+    checkpoint_conn = sqlite3.connect(CHECKPOINT_DB, check_same_thread=False)
+    checkpointer = SqliteSaver(checkpoint_conn)
+    checkpointer.setup()
+
     agent = Agent(
         model=build_model(),
         search_tool=SearchDocsTool(embedder=embedder, store=store),
         github_tool=GitHubTool(),
+        checkpointer=checkpointer,
     )
+
     logger.info("Ready — collection holds %d chunks", store.count())
 
     yield
+
+    if checkpoint_conn is not None:
+        checkpoint_conn.close()
 
     embedder = None
     store = None
     llm = None
     agent = None
+    checkpoint_conn = None
 
 
 app = FastAPI(title="Internal Docs QA", lifespan=lifespan)
@@ -231,6 +252,53 @@ def agent_chat(request: AgentChatRequest) -> AgentChatResponse:
     ]
 
     return AgentChatResponse(
+        question=request.question,
+        answer=result.answer,
+        citations=citations,
+        tool_trace=result.tool_trace,
+        steps=result.steps,
+        hit_step_limit=result.hit_step_limit,
+    )
+
+
+@app.post(
+    "/api/v3/chat",
+    response_model=SessionChatResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "Not found"},
+        405: {"model": ErrorResponse, "description": "Method not allowed"},
+        422: {"model": ErrorResponse, "description": "Invalid request"},
+        500: {"model": ErrorResponse, "description": "Unexpected error"},
+    },
+)
+def chat_v3(request: SessionChatRequest) -> SessionChatResponse:
+    """Answer a question in the context of a conversation."""
+    if agent is None:
+        raise RuntimeError("Service not initialised")
+
+    session_id = request.session_id or str(uuid4())
+    logger.info(
+        "Session %s (%s)",
+        session_id,
+        "new" if request.session_id is None else "continuing",
+    )
+
+    result = agent.run(request.question, session_id=session_id)
+
+    if result.hit_step_limit:
+        logger.warning("Step limit reached in session %s", session_id)
+
+    citations = [
+        Citation(
+            filename=meta["filename"],
+            path=meta["path"],
+            chunk_index=meta["chunk_index"],
+        )
+        for meta in result.citations
+    ]
+
+    return SessionChatResponse(
+        session_id=session_id,
         question=request.question,
         answer=result.answer,
         citations=citations,

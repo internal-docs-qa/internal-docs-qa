@@ -74,3 +74,26 @@ class AgentChatResponse(BaseModel):
     tool_trace: list[str]
     steps: int
     hit_step_limit: bool
+
+
+class SessionChatRequest(BaseModel):
+    question: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="The natural language question",
+        examples=["What is our deployment strategy?"],
+    )
+    session_id: str | None = Field(
+        default=None,
+        description="Continue an existing conversation. Omit to start a new one.",
+    )
+
+
+class SessionChatResponse(BaseModel):
+    session_id: str
+    question: str
+    answer: str
+    citations: list[Citation]
+    tool_trace: list[str]
+    steps: int
+    hit_step_limit: bool
