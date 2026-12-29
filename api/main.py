@@ -1,15 +1,20 @@
 """FastAPI application exposing document retrieval and the agent."""
 
+import json
 import logging
 import sqlite3
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any
 from uuid import uuid4
 
+import aiosqlite
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.models import (
@@ -35,6 +40,7 @@ embedder: Embedder | None = None
 store: VectorStore | None = None
 agent: Agent | None = None
 checkpoint_conn: sqlite3.Connection | None = None
+async_checkpoint_conn: aiosqlite.Connection | None = None
 
 
 @asynccontextmanager
@@ -52,7 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    global embedder, store, agent, checkpoint_conn
+    global embedder, store, agent, checkpoint_conn, async_checkpoint_conn
 
     logger.info("Loading embedding model")
     embedder = Embedder()
@@ -64,11 +70,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     checkpointer = SqliteSaver(checkpoint_conn)
     checkpointer.setup()
 
+    # graph.invoke() needs the sync saver, graph.astream() the async one.
+    # Both point at the same file.
+    async_checkpoint_conn = await aiosqlite.connect(CHECKPOINT_DB)
+    async_checkpointer = AsyncSqliteSaver(async_checkpoint_conn)
+    await async_checkpointer.setup()
+
     agent = Agent(
         model=build_model(),
         search_tool=SearchDocsTool(embedder=embedder, store=store),
         github_tool=GitHubTool(),
         checkpointer=checkpointer,
+        async_checkpointer=async_checkpointer,
     )
 
     logger.info("Ready — collection holds %d chunks", store.count())
@@ -78,13 +91,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if checkpoint_conn is not None:
         checkpoint_conn.close()
 
+    if async_checkpoint_conn is not None:
+        await async_checkpoint_conn.close()
+    if checkpoint_conn is not None:
+        checkpoint_conn.close()
+
     embedder = None
     store = None
     agent = None
     checkpoint_conn = None
+    async_checkpoint_conn = None
 
 
 app = FastAPI(title="Internal Docs QA", lifespan=lifespan)
+# The React dev server runs on a different port, which browsers treat as a
+# different origin and block by default.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.exception_handler(RequestValidationError)
@@ -217,3 +244,29 @@ def chat_v3(request: SessionChatRequest) -> SessionChatResponse:
         steps=result.steps,
         hit_step_limit=result.hit_step_limit,
     )
+
+
+def sse(event: str, data: dict[str, Any]) -> str:
+    """Format one Server-Sent Event."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+@app.post("/api/v3/chat/stream")
+async def chat_stream(request: SessionChatRequest) -> StreamingResponse:
+    """Answer a question, streaming tokens and tool activity as they happen."""
+    if agent is None:
+        raise RuntimeError("Service not initialised")
+
+    session_id = request.session_id or str(uuid4())
+    logger.info(
+        "Streaming session %s (%s)",
+        session_id,
+        "new" if request.session_id is None else "continuing",
+    )
+
+    async def events() -> AsyncGenerator[str]:
+        yield sse("start", {"session_id": session_id})
+        async for kind, payload in agent.stream(request.question, session_id=session_id):
+            yield sse(kind, payload)
+
+    return StreamingResponse(events(), media_type="text/event-stream")
