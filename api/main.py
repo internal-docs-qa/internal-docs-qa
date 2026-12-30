@@ -2,19 +2,18 @@
 
 import json
 import logging
-import sqlite3
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
 
-import aiosqlite
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.redis import RedisSaver
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.models import (
@@ -34,13 +33,12 @@ from tools.search_docs import SearchDocsTool
 
 logger = logging.getLogger(__name__)
 
-CHECKPOINT_DB = "checkpoints.db"
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
+SESSION_TTL = {"default_ttl": 60, "refresh_on_read": True}
 
 embedder: Embedder | None = None
 store: VectorStore | None = None
 agent: Agent | None = None
-checkpoint_conn: sqlite3.Connection | None = None
-async_checkpoint_conn: aiosqlite.Connection | None = None
 
 
 @asynccontextmanager
@@ -58,23 +56,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    global embedder, store, agent, checkpoint_conn, async_checkpoint_conn
+    global embedder, store, agent
 
     logger.info("Loading embedding model")
     embedder = Embedder()
     store = VectorStore()
 
-    # check_same_thread=False so FastAPI's thread pool can share one
-    # connection; SqliteSaver locks internally.
-    checkpoint_conn = sqlite3.connect(CHECKPOINT_DB, check_same_thread=False)
-    checkpointer = SqliteSaver(checkpoint_conn)
+    checkpointer = RedisSaver(REDIS_URL, ttl=SESSION_TTL)
     checkpointer.setup()
 
-    # graph.invoke() needs the sync saver, graph.astream() the async one.
-    # Both point at the same file.
-    async_checkpoint_conn = await aiosqlite.connect(CHECKPOINT_DB)
-    async_checkpointer = AsyncSqliteSaver(async_checkpoint_conn)
-    await async_checkpointer.setup()
+    async_checkpointer = AsyncRedisSaver(REDIS_URL, ttl=SESSION_TTL)
+    await async_checkpointer.asetup()
+
+    logger.info(
+        "Sessions in Redis at %s, expiring after %d min of inactivity",
+        REDIS_URL,
+        SESSION_TTL["default_ttl"],
+    )
 
     agent = Agent(
         model=build_model(),
@@ -88,19 +86,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     yield
 
-    if checkpoint_conn is not None:
-        checkpoint_conn.close()
-
-    if async_checkpoint_conn is not None:
-        await async_checkpoint_conn.close()
-    if checkpoint_conn is not None:
-        checkpoint_conn.close()
-
     embedder = None
     store = None
     agent = None
-    checkpoint_conn = None
-    async_checkpoint_conn = None
 
 
 app = FastAPI(title="Internal Docs QA", lifespan=lifespan)

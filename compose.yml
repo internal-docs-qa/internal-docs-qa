@@ -7,5 +7,11 @@ services:
     volumes:
       - chroma_data:/data
 
+  redis:
+    image: redis:8-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+
 volumes:
   chroma_data:
